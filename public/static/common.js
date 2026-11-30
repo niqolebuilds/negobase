@@ -77,7 +77,10 @@ function reportBody(r) {
       el("div", {}, el("span", { text: "Berhasil" }), el("b", { text: `${num(r.ok)} dari ${num(r.total)} baris` })),
       el("div", {}, el("span", { text: "Error" }), el("b", { text: num(r.errors.length) })),
       el("div", {}, el("span", { text: "Diabaikan" }), el("b", { text: num(r.ignored.length) })),
-      el("div", {}, el("span", { text: "Diperbaiki otomatis" }), el("b", { text: num(r.fixed.length) }))),
+      el("div", {}, el("span", { text: "Diperbaiki otomatis" }), el("b", { text: num(r.fixed.length) })),
+      el("div", {}, el("span", { text: "Perlu dicek" }), el("b", { text: num((r.review || []).length) }))),
+    (r.review || []).length ? el("h4", { text: "Perlu dicek (diterima, tapi mohon dilihat)" }) : null,
+    list(r.review || [], [{ label: "Baris", get: (x) => x.row }, { label: "Kode", get: (x) => x.code || "—" }, { label: "Catatan", get: (x) => x.message }]),
     r.errors.length ? el("h4", { text: "Baris error (tidak disimpan)" }) : null,
     list(r.errors, [{ label: "Baris", get: (x) => x.row }, { label: "Kode", get: (x) => x.code || "—" }, { label: "Alasan", get: (x) => x.message }]),
     r.ignored.length ? el("h4", { text: "Baris diabaikan" }) : null,
@@ -327,6 +330,7 @@ function initCommonZoomController() {
   } catch (_) {}
 
   const apply = (scale, save = true) => {
+    if (window.matchMedia("(max-width: 760px)").matches) scale = 1;   // no custom page zoom on a phone
     scale = Math.min(1.4, Math.max(0.7, Math.round(scale * 100) / 100));
     const pct = Math.round(scale * 100);
     document.documentElement.style.zoom = String(scale);
