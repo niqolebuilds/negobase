@@ -126,8 +126,12 @@ export function enrichCycleItem(item: any, ppn = DEFAULT_PPN, cycle?: any) {
   const poAvgPc: number | null = it.po_avg_price ? it.po_avg_price / poPack : null;
   it.po_avg_pc = poAvgPc;
   it.po_unit_price = poAvgPc != null ? poAvgPc * vat : null;
-  it.annual_pcs = it.po_qty_12m ? (it.po_qty_12m * poPack * 12) / monthsElapsed : null;
-  it.po_annualized_value = ((it.po_value_12m || 0) * 12) / monthsElapsed;          // before PPN
+  // Only this year's PO is scaled up to a year (x 12 / running months). PO of an earlier year is already a full year
+  // and is used as it is.
+  const yearFactor = it.po_annualize === false ? 1 : 12 / monthsElapsed;
+  it.po_year_factor = yearFactor;
+  it.annual_pcs = it.po_qty_12m ? it.po_qty_12m * poPack * yearFactor : null;
+  it.po_annualized_value = (it.po_value_12m || 0) * yearFactor;          // before PPN
   it.po_annualized_value_ppn = it.po_annualized_value * vat;                      // "Nilai PO setahun (+PPN)"
 
   // ---- MOU: only when the SKU really is in the MOU

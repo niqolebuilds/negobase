@@ -203,8 +203,10 @@ function enrichCycleItem(item, ppn = DEFAULT_PPN, cycle) {
   const poAvgPc = it.po_avg_price ? it.po_avg_price / poPack : null;
   it.po_avg_pc = poAvgPc;
   it.po_unit_price = poAvgPc != null ? poAvgPc * vat : null;
-  it.annual_pcs = it.po_qty_12m ? it.po_qty_12m * poPack * 12 / monthsElapsed : null;
-  it.po_annualized_value = (it.po_value_12m || 0) * 12 / monthsElapsed;
+  const yearFactor = it.po_annualize === false ? 1 : 12 / monthsElapsed;
+  it.po_year_factor = yearFactor;
+  it.annual_pcs = it.po_qty_12m ? it.po_qty_12m * poPack * yearFactor : null;
+  it.po_annualized_value = (it.po_value_12m || 0) * yearFactor;
   it.po_annualized_value_ppn = it.po_annualized_value * vat;
   it.in_mou = it.mou_hna != null && it.mou_qty > 0;
   it.mou_unit_price = it.in_mou ? it.mou_hna / it.mou_qty * (1 - (it.mou_disc || 0)) * vat : null;
@@ -1741,8 +1743,8 @@ var SECTION_TITLES = {
   margin: "MARGIN & IMPACT ANALYSIS"
 };
 var periodsList = [
-  { id: 1, name: "CnC 2026 End-Year", category: "CnC", half: "End-Year", year: 2026, active: true, months_elapsed: 12, created_at: nowIso(), po_rows_count: 0, formulary_count: 0, sku_master_count: 0, sku_tagging_count: 0 },
-  { id: 2, name: "Drugs 2026 Mid-Year", category: "Drugs", half: "Mid-Year", year: 2026, active: false, months_elapsed: 6, created_at: nowIso(), po_rows_count: 0, formulary_count: 0, sku_master_count: 0, sku_tagging_count: 0 }
+  { id: 1, name: "CnC 2026 End-Year", category: "CnC", half: "End-Year", year: 2026, active: true, months_elapsed: 10, po_cutoff: "2026-10-31", created_at: nowIso(), po_rows_count: 0, formulary_count: 0, sku_master_count: 0, sku_tagging_count: 0 },
+  { id: 2, name: "Drugs 2026 Mid-Year", category: "Drugs", half: "Mid-Year", year: 2026, active: false, months_elapsed: 6, po_cutoff: "2026-06-30", created_at: nowIso(), po_rows_count: 0, formulary_count: 0, sku_master_count: 0, sku_tagging_count: 0 }
 ];
 var periodDataMap = /* @__PURE__ */ new Map();
 function periodDataFor(id) {
@@ -1753,9 +1755,16 @@ function periodDataFor(id) {
   }
   return d;
 }
+var sharedPo = { rows: [], file: null, report: null };
+function monthsFromCutoff(cutoff, year) {
+  if (!cutoff || !/^\d{4}-\d{2}-\d{2}$/.test(cutoff)) return 12;
+  const [y, m] = cutoff.split("-").map(Number);
+  return y === year ? Math.min(12, Math.max(1, m)) : 12;
+}
+var poInPeriod = (per) => sharedPo.rows.filter((r) => !per?.po_cutoff || r.date && r.date <= per.po_cutoff);
 function syncPeriodCounts(per) {
   const d = periodDataFor(per.id);
-  per.po_rows_count = d.po.length;
+  per.po_rows_count = poInPeriod(per).length;
   per.formulary_count = d.formulary.length;
   per.sku_master_count = 0;
   per.benchmark_count = d.benchmarks.length;
@@ -2188,7 +2197,7 @@ function buildItemsForPrincipal(p2, pd, mouRows, per) {
   const poUnits = /* @__PURE__ */ new Map();
   let from = "", to = "";
   const perYear = /* @__PURE__ */ new Map();
-  for (const r of pd.po) {
+  for (const r of poInPeriod(per)) {
     const mine = normName(r.vendor) === pname || tagged.has(r.code);
     if (!mine || !r.code) continue;
     used++;
@@ -2200,7 +2209,7 @@ function buildItemsForPrincipal(p2, pd, mouRows, per) {
       byCode.set(r.code, it);
       source[r.code] = "po";
     }
-    if (r.price > 0) it.last_po_price = r.price;
+    if (r.price > 0 && r.qty > 0) it.last_po_price = r.price;
     if (r.unit) {
       it.po_unit_text = r.unit;
       if (!poUnits.has(r.code)) poUnits.set(r.code, /* @__PURE__ */ new Set());
@@ -2212,7 +2221,7 @@ function buildItemsForPrincipal(p2, pd, mouRows, per) {
     const slot = ym.get(year) || { qty: 0, value: 0, posQty: 0, posValue: 0 };
     slot.qty += r.qty;
     slot.value += r.amount;
-    if (r.qty > 0) {
+    if (r.qty > 0 && r.price > 0) {
       slot.posQty += r.qty;
       slot.posValue += r.amount;
     }
@@ -2223,12 +2232,14 @@ function buildItemsForPrincipal(p2, pd, mouRows, per) {
     const it = byCode.get(code);
     if (!it) continue;
     for (const [y, v] of ym) it.po_years[y] = { qty: v.qty, value: v.value, avg: v.posQty > 0 ? v.posValue / v.posQty : null };
-    const chosen = ym.has(curYear) ? [ym.get(curYear)] : [...ym.values()];
-    it.po_qty_12m = chosen.reduce((s, v) => s + v.qty, 0);
-    it.po_value_12m = chosen.reduce((s, v) => s + v.value, 0);
-    const pq = chosen.reduce((s, v) => s + v.posQty, 0), pv = chosen.reduce((s, v) => s + v.posValue, 0);
-    it.po_avg_price = pq > 0 ? pv / pq : null;
-    it.po_year_used = ym.has(curYear) ? curYear : "all";
+    const prior = [...ym.keys()].filter((y) => y < curYear).sort().pop();
+    const useYear = ym.has(curYear) ? curYear : prior;
+    const chosen = useYear ? ym.get(useYear) : { qty: 0, value: 0, posQty: 0, posValue: 0 };
+    it.po_qty_12m = chosen.qty;
+    it.po_value_12m = chosen.value;
+    it.po_avg_price = chosen.posQty > 0 ? chosen.posValue / chosen.posQty : null;
+    it.po_year_used = useYear || null;
+    it.po_annualize = useYear === curYear;
     it.po_cur_year = curYear;
   }
   const bucket = new Map(bucketList.map((b) => [b.code, b]));
@@ -2257,7 +2268,7 @@ function buildItemsForPrincipal(p2, pd, mouRows, per) {
     summary: {
       items: items.length,
       by_source,
-      po: { period_from: from || null, period_to: to || null, po_lines_used: used, po_lines: pd.po.length },
+      po: { period_from: from || null, period_to: to || null, po_lines_used: used, po_lines: poInPeriod(per).length, po_cutoff: per?.po_cutoff || null },
       several_po_units: [...poUnits.entries()].filter(([, u]) => u.size > 1).map(([c]) => c),
       mou_errors: mou.errors
     }
@@ -2267,16 +2278,17 @@ function loadSamplePeriodData() {
   const po = readCsvFile(path.join(DATA_NEGO_SAMPLE_DIR, "po_export.csv")).map((r) => normalizePoRow(r)).filter((x) => !!x);
   const formulary = readCsvFile(path.join(DATA_NEGO_SAMPLE_DIR, "formulary.csv")).map((r) => normalizeFormularyRow(r)).filter((x) => !!x);
   const stamp = { at: nowIso(), by: "sample data" };
+  sharedPo.rows = po.map((x) => ({ ...x }));
+  sharedPo.file = { name: "po_export.csv", rows: po.length, ...stamp };
+  sharedPo.report = null;
   for (const per of periodsList) {
     const pd = periodDataFor(per.id);
-    pd.po = po.map((x) => ({ ...x }));
     pd.formulary = formulary.map((x) => ({ ...x }));
     pd.tagging = formulary.filter((f) => f.principal).map((f) => ({ code: f.code, principal: f.principal }));
     pd.skus = [];
     pd.benchmarks = [];
     pd.reports = {};
     pd.files = {
-      po_export: { name: "po_export.csv", rows: pd.po.length, ...stamp },
       formulary: { name: "formulary.csv", rows: pd.formulary.length, ...stamp },
       sku_tagging: { name: "formulary.csv (Principal column)", rows: pd.tagging.length, ...stamp }
     };
@@ -2837,7 +2849,7 @@ function globalFacts() {
   const expiring = principalsList.filter((p2) => p2.mou_end && daysBetween(today, p2.mou_end) >= 0 && daysBetween(today, p2.mou_end) / 30.44 <= alertMonths);
   const periods = periodsList.map((per) => {
     const d = periodDataFor(per.id);
-    return `  \u2022 ${per.name} (${per.category}, ${per.active ? "aktif" : "tidak aktif"}): PO ${d.po.length} baris, formularium ${d.formulary.length} baris, tagging ${d.tagging.length} baris, benchmark ${d.benchmarks.length} baris`;
+    return `  \u2022 ${per.name} (${per.category}, ${per.active ? "aktif" : "tidak aktif"}): PO ${poInPeriod(per).length} baris (s.d. ${per.po_cutoff || "semua tanggal"}), formularium ${d.formulary.length} baris, tagging ${d.tagging.length} baris, benchmark ${d.benchmarks.length} baris`;
   }).join("\n");
   return `DATA APP (sumber kebenaran satu-satunya):
 \u2022 Tanggal hari ini: ${today}
@@ -2899,7 +2911,7 @@ ${rows.map((p2) => `- ${p2.name}: ${fmtDateId(p2.mou_end)} (${daysBetween(today,
     const label = { po: "PO", formulary: "formularium", tagging: "tagging SKU", benchmark: "benchmark" }[kind];
     const count = (p2) => {
       const d = periodDataFor(p2.id);
-      return { po: d.po.length, formulary: d.formulary.length, tagging: d.tagging.length, benchmark: d.benchmarks.length }[kind];
+      return { po: poInPeriod(p2).length, formulary: d.formulary.length, tagging: d.tagging.length, benchmark: d.benchmarks.length }[kind];
     };
     if (per) return `Data ${label} periode ${per.name}: ${count(per).toLocaleString("id-ID")} baris yang tersimpan di app.`;
     return `Data ${label} per periode:
@@ -3410,7 +3422,7 @@ app.get("/api/nego/cycles/:cid", (req, res) => {
     events: (cycleEventsMap.get(cid) || []).slice(0, 300),
     period: (() => {
       const per = periodsList.find((x) => x.id === (c.period_id || 1));
-      return per ? { id: per.id, name: per.name, category: per.category, months_elapsed: per.months_elapsed, po_rows: per.po_rows_count, formulary: per.formulary_count, sku_tagging: per.sku_tagging_count } : null;
+      return per ? { id: per.id, name: per.name, category: per.category, months_elapsed: per.months_elapsed, po_rows: per.po_rows_count, po_cutoff: per.po_cutoff || null, months_elapsed_manual: !!per.months_manual, formulary: per.formulary_count, sku_tagging: per.sku_tagging_count } : null;
     })(),
     has_mou_file: mouStore.has(normName(c.principal?.name)),
     ppn,
@@ -3758,8 +3770,11 @@ app.post("/api/admin/periods", (req, res) => {
   if (!category) return res.status(400).json({ error: "Category must be Drugs or CnC" });
   if (!half) return res.status(400).json({ error: "Choose Mid-Year or End-Year" });
   if (!Number.isInteger(year) || year < 2020 || year > 2100) return res.status(400).json({ error: "Enter a valid year" });
-  const months = Math.round(Number(body.months_elapsed) || 12);
-  if (months < 1 || months > 12) return res.status(400).json({ error: "Running months must be 1 to 12" });
+  const cutoff = body.po_cutoff ? toIsoDate(String(body.po_cutoff)) : `${year}-${half === "Mid-Year" ? "06-30" : "10-31"}`;
+  if (!cutoff) return res.status(400).json({ error: "PO cut-off date is not valid" });
+  const manualMonths = body.months_elapsed != null && body.months_elapsed !== "" ? Math.round(Number(body.months_elapsed)) : null;
+  if (manualMonths != null && (manualMonths < 1 || manualMonths > 12)) return res.status(400).json({ error: "Running months must be 1 to 12" });
+  const months = manualMonths ?? monthsFromCutoff(cutoff, year);
   const name = `${category} ${year} ${half}`;
   if (periodsList.some((x) => x.name.toLowerCase() === name.toLowerCase())) return res.status(409).json({ error: `${name} already exists` });
   const p2 = {
@@ -3770,6 +3785,8 @@ app.post("/api/admin/periods", (req, res) => {
     year,
     active: false,
     months_elapsed: months,
+    po_cutoff: cutoff,
+    months_manual: manualMonths != null,
     created_at: nowIso(),
     po_rows_count: 0,
     formulary_count: 0,
@@ -3777,7 +3794,8 @@ app.post("/api/admin/periods", (req, res) => {
     sku_tagging_count: 0
   };
   periodsList.push(p2);
-  logAudit(actingUser().email, "period.create", { name });
+  syncPeriodCounts(p2);
+  logAudit(actingUser().email, "period.create", { name, po_cutoff: cutoff, months });
   res.json(p2);
 });
 app.post("/api/admin/periods/:id/activate", (req, res) => {
@@ -3790,10 +3808,27 @@ app.post("/api/admin/periods/:id/activate", (req, res) => {
 app.patch("/api/admin/periods/:id", (req, res) => {
   const per = periodsList.find((p2) => p2.id === Number(req.params.id));
   if (!per) return res.status(404).json({ error: "Period not found" });
-  const months = Math.round(Number(req.body?.months_elapsed));
-  if (!(months >= 1 && months <= 12)) return res.status(400).json({ error: "Running months must be 1 to 12" });
-  per.months_elapsed = months;
-  logAudit(actingUser().email, "period.months", { period: per.name, months });
+  const b = req.body || {};
+  if (b.po_cutoff !== void 0) {
+    const c = b.po_cutoff ? toIsoDate(String(b.po_cutoff)) : null;
+    if (b.po_cutoff && !c) return res.status(400).json({ error: "PO cut-off date is not valid" });
+    per.po_cutoff = c;
+    if (!per.months_manual) per.months_elapsed = monthsFromCutoff(c, per.year);
+  }
+  if (b.months_elapsed !== void 0) {
+    if (b.months_elapsed === null || b.months_elapsed === "") {
+      per.months_manual = false;
+      per.months_elapsed = monthsFromCutoff(per.po_cutoff, per.year);
+    } else {
+      const months = Math.round(Number(b.months_elapsed));
+      if (!(months >= 1 && months <= 12)) return res.status(400).json({ error: "Running months must be 1 to 12" });
+      per.months_elapsed = months;
+      per.months_manual = true;
+    }
+  }
+  syncPeriodCounts(per);
+  refreshPoOfPeriod(per.id);
+  logAudit(actingUser().email, "period.update", { period: per.name, po_cutoff: per.po_cutoff, months: per.months_elapsed, manual: !!per.months_manual });
   res.json(per);
 });
 var PERIOD_KINDS = {
@@ -3802,28 +3837,40 @@ var PERIOD_KINDS = {
   sku_tagging: { label: "SKU - principal tagging", need: [["ERP Code", "Kode Barang", "Item Number", "Item Code"], ["Principal", "Vendor", "Vendor Name"]], names: "ERP Code, Principal" },
   benchmark: { label: "Market benchmark (competitor prices)", need: [["ERP Code", "Kode Barang", "Item Number", "Item Code"], ["Price/PCS", "Price per PCS", "Harga/PCS", "Harga"]], names: "ERP Code, Source, Price/PCS (incl. PPN), Link" }
 };
+function ingestPo(rows, file) {
+  const spec = PERIOD_KINDS.po_export;
+  const rep = { kind: "po_export", label: spec.label, file, at: nowIso(), by: actingUser().email, total: rows.length, ok: 0, errors: [], ignored: [], fixed: [], review: [] };
+  const out = [];
+  rows.forEach((r, i) => {
+    const line = i + 2;
+    const code0 = normalizeCode(pick(r, "Item Number", "ERP Code", "Kode Barang", "Item Code"));
+    const x = normalizePoRow(r, (field, from, to) => rep.fixed.push({ row: line, code: code0, field, from: String(from), to: String(to) }));
+    if (!x) {
+      rep.errors.push({ row: line, code: code0, message: "Kode barang kosong" });
+      return;
+    }
+    if (!x.vendor) {
+      rep.errors.push({ row: line, code: x.code, message: "Vendor kosong" });
+      return;
+    }
+    const where = [x.date || "tanpa tanggal", x.hospital].filter(Boolean).join(", ");
+    if (x.qty < 0) rep.review.push({ row: line, code: x.code, message: `PO retur: qty ${x.qty} (${where}). Retur mengurangi qty dan nilai PO.` });
+    else if (x.price === 0) rep.review.push({ row: line, code: x.code, message: `PO bonus: harga 0 (${where}). Tidak dipakai untuk harga PO terakhir dan rata-rata.` });
+    if (!x.date) rep.review.push({ row: line, code: x.code, message: "Tanggal PO kosong atau tidak terbaca. Baris ini tidak ikut periode yang punya cut-off." });
+    out.push(x);
+  });
+  sharedPo.rows = out;
+  sharedPo.file = { name: file, rows: out.length, at: nowIso(), by: actingUser().email };
+  sharedPo.report = rep;
+  rep.ok = out.length;
+  return rep;
+}
 function ingestPeriodRows(kind, rows, pd, per, file) {
   const spec = PERIOD_KINDS[kind];
-  const rep = { kind, label: spec.label, file, at: nowIso(), by: actingUser().email, total: rows.length, ok: 0, errors: [], ignored: [], fixed: [] };
+  const rep = { kind, label: spec.label, file, at: nowIso(), by: actingUser().email, total: rows.length, ok: 0, errors: [], ignored: [], fixed: [], review: [] };
   const seen = /* @__PURE__ */ new Set();
   if (kind === "po_export") {
-    const out = [];
-    rows.forEach((r, i) => {
-      const line = i + 2;
-      const code0 = normalizeCode(pick(r, "Item Number", "ERP Code", "Kode Barang", "Item Code"));
-      const x = normalizePoRow(r, (field, from, to) => rep.fixed.push({ row: line, code: code0, field, from: String(from), to: String(to) }));
-      if (!x) {
-        rep.errors.push({ row: line, code: code0, message: "Kode barang kosong" });
-        return;
-      }
-      if (!x.vendor) {
-        rep.errors.push({ row: line, code: x.code, message: "Vendor kosong" });
-        return;
-      }
-      out.push(x);
-    });
-    pd.po = out;
-    rep.ok = out.length;
+    return ingestPo(rows, file);
   } else if (kind === "formulary") {
     const out = [];
     rows.forEach((r, i) => {
@@ -3870,6 +3917,13 @@ function ingestPeriodRows(kind, rows, pd, per, file) {
     });
     pd.tagging = out;
     rep.ok = out.length;
+    const owners = /* @__PURE__ */ new Map();
+    for (const x of out) owners.set(x.code, (owners.get(x.code) || /* @__PURE__ */ new Set()).add(x.principal));
+    rows.forEach((r, i) => {
+      const code = normalizeCode(pick(r, "ERP Code", "Kode Barang", "Item Number", "Item Code"));
+      const set = owners.get(code);
+      if (set && set.size > 1) rep.review.push({ row: i + 2, code, message: `SKU di-tag ke ${set.size} principal: ${[...set].join(", ")}. SKU ini masuk item list keduanya.` });
+    });
   } else if (kind === "benchmark") {
     const out = [];
     rows.forEach((r, i) => {
@@ -3908,17 +3962,66 @@ app.post("/api/admin/periods/:id/upload", withFiles(fileUpload.single("file")), 
   }
   const pd = periodDataFor(per.id);
   const report = ingestPeriodRows(kind, rows, pd, per, file.originalname);
-  pd.reports[kind] = report;
-  pd.files[kind] = { name: file.originalname, rows: report.ok, at: nowIso(), by: actingUser().email };
+  if (kind === "po_export") {
+    periodsList.forEach((x) => {
+      syncPeriodCounts(x);
+    });
+    refreshPoAll();
+  } else {
+    pd.reports[kind] = report;
+    pd.files[kind] = { name: file.originalname, rows: report.ok, at: nowIso(), by: actingUser().email };
+  }
   syncPeriodCounts(per);
   logAudit(actingUser().email, "period.upload", { period: per.name, kind, file: file.originalname, rows: report.ok, errors: report.errors.length, fixed: report.fixed.length });
   res.json({ period: per, kind, rows: report.ok, skipped: report.errors.length, report });
 });
+app.post("/api/admin/po/upload", withFiles(fileUpload.single("file")), async (req, res) => {
+  const file = req.file;
+  if (!file) return res.status(400).json({ error: "Choose a file first" });
+  let rows;
+  try {
+    rows = await readTable(file);
+  } catch (e) {
+    return res.status(400).json({ error: `Could not read the file: ${e.message}` });
+  }
+  if (!rows.length) return res.status(400).json({ error: "The file has no data rows" });
+  const spec = PERIOD_KINDS.po_export;
+  const missing = spec.need.filter((aliases) => !hasColumn(rows, ...aliases)).map((a) => a[0]);
+  if (missing.length) return res.status(400).json({ error: `${spec.label}: missing column ${missing.join(", ")}. Expected columns: ${spec.names}. Found: ${Object.keys(rows[0]).join(", ")}` });
+  const report = ingestPo(rows, file.originalname);
+  periodsList.forEach((x) => syncPeriodCounts(x));
+  refreshPoAll();
+  logAudit(actingUser().email, "po.upload", { file: file.originalname, rows: report.ok, errors: report.errors.length, review: report.review.length });
+  res.json({ report, periods: periodsList });
+});
+app.get("/api/admin/po", (_req, res) => {
+  res.json({ file: sharedPo.file, rows: sharedPo.rows.length, report: sharedPo.report, from: sharedPo.rows.reduce((m, r) => r.date && (!m || r.date < m) ? r.date : m, ""), to: sharedPo.rows.reduce((m, r) => r.date && r.date > m ? r.date : m, "") });
+});
 app.get("/api/admin/periods/:id/report/:kind", (req, res) => {
-  const rep = periodDataFor(Number(req.params.id)).reports[String(req.params.kind)];
+  const rep = String(req.params.kind) === "po_export" ? sharedPo.report : periodDataFor(Number(req.params.id)).reports[String(req.params.kind)];
   if (!rep) return res.status(404).json({ error: "No upload report yet" });
   res.json(rep);
 });
+var PO_ITEM_FIELDS = ["po_qty_12m", "po_value_12m", "po_avg_price", "last_po_price", "po_years", "po_year_used", "po_annualize", "po_cur_year"];
+function refreshPoOfCycle(c) {
+  const per = periodsList.find((x) => x.id === c.period_id);
+  const items = cycleItemsMap.get(c.id) || [];
+  if (!per || !items.length) return;
+  c.months_elapsed = per.months_elapsed;
+  const p2 = principalsList.find((x) => x.id === c.principal_id) || c.principal;
+  const fresh = new Map(buildItemsForPrincipal(p2, periodDataFor(per.id), mouStore.get(normName(p2.name)) || [], per).items.map((i) => [i.erp_code, i]));
+  for (const it of items) {
+    const f = fresh.get(it.erp_code);
+    for (const k of PO_ITEM_FIELDS) it[k] = f ? f[k] : k === "po_years" ? {} : k === "po_qty_12m" || k === "po_value_12m" ? 0 : null;
+  }
+  scanCycleAnomalies(c.id);
+}
+function refreshPoOfPeriod(periodId) {
+  for (const c of cyclesList) if (c.period_id === periodId) refreshPoOfCycle(c);
+}
+function refreshPoAll() {
+  for (const c of cyclesList) refreshPoOfCycle(c);
+}
 var PRINCIPAL_COLUMNS = ["Principal", "Distributor", "Category", "Negotiation Type", "Binding", "Current MOU Start", "Current MOU End", "PIC", "Email", "WhatsApp", "Notes"];
 var PRINCIPAL_TEMPLATE_ROWS = [
   ["PT Medika Nusantara", "PT Distributor Sejahtera", "CnC", "Renewal", "Nett to Disc", "2024-02-01", "2027-01-31", "Budi Santoso", "budi@medika.com", "08123456789", "Annual renewal"],
@@ -4366,7 +4469,7 @@ app.post("/api/admin/nego/cycles/:cid/prepare", withFiles(fileUpload.any()), asy
     columns_used = { mou: { "ERP Code": "ERP Code", "MOU qty": "MOU_Qty/PO Unit", "MOU HNA": "MOU_HNA/PO Unit (excl. PPN)", "MOU disc": "MOU_Disc%" } };
   }
   const mouRows = mouStore.get(key) || [];
-  if (!pd.po.length && !pd.formulary.length && !mouRows.length) {
+  if (!sharedPo.rows.length && !pd.formulary.length && !mouRows.length) {
     return res.status(400).json({ error: `No data for ${per?.name || "this period"} yet. An admin uploads the PO export and formulary once in Admin \u2192 Negotiation Periods.` });
   }
   const built = buildItemsForPrincipal(p2, pd, mouRows, per);
@@ -4776,7 +4879,7 @@ app.post("/api/admin/master/bucket", withFiles(fileUpload.single("file")), async
   if (!rows.length || !hasColumn(rows, "ERP Code", "Kode Barang", "Item Number") || !hasColumn(rows, "Bucket")) {
     return res.status(400).json({ error: "The file needs the columns ERP Code and Bucket (Consump or Charge). SBP is optional." });
   }
-  const rep = { kind: "bucket", label: "DB Bucket", file: file.originalname, at: nowIso(), by: actingUser().email, total: rows.length, ok: 0, errors: [], ignored: [], fixed: [] };
+  const rep = { kind: "bucket", label: "DB Bucket", file: file.originalname, at: nowIso(), by: actingUser().email, total: rows.length, ok: 0, errors: [], ignored: [], fixed: [], review: [] };
   const next = [];
   const seen = /* @__PURE__ */ new Set();
   rows.forEach((r, i) => {

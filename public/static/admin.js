@@ -29,11 +29,13 @@ async function adminPeriods(body) {
   const periodListBox = el("div");
   const newPeriodFormBox = el("div");
   const uploadGridBox = el("div");
+  const poBox = el("div");
 
   body.append(
     card("Negotiation Periods & Central Data Hub",
       "Manage negotiation periods (e.g. CnC 2026 End-Year, Drugs 2026 Mid-Year). One period is active per category, so Drugs and CnC run at the same time. Upload the PO export, formulary, SKU tagging and market benchmark once per period. Master SKU lives in Master data.",
       statusBox),
+    card("PO Data Hub (semua periode)", "PO diupload SEKALI di sini, semua tahun. Tiap periode hanya memakai PO sampai tanggal cut-off-nya. PO retur, bonus, dan tanggal kosong tidak ditolak, tapi masuk daftar Perlu dicek.", poBox),
     card("Active Period Data Hubs", "Centralized upload of period data. After each upload you see how many rows were saved, which were rejected and why, and what was repaired.", uploadGridBox),
     card("All Negotiation Periods", "Activating a period only changes the active period of its own category.", periodListBox),
     card("Create New Negotiation Period", "Start a new negotiation cycle with custom category and running months.", newPeriodFormBox)
@@ -48,10 +50,10 @@ async function adminPeriods(body) {
   }
 
   const periods = pData.periods || [];
+  await drawPoHub(poBox);
   // One active period per category: Drugs and CnC run side by side, each with its own data hub.
   const actives = periods.filter((p) => p.active);
   const UPLOAD_CARDS = [
-    { kind: "po_export", label: "PO Export (raw PO lines)", desc: "Raw PO lines. Qty, value, average price and yearly figures per item are calculated by the app. Units and codes are tidied automatically.", cols: "Vendor Name, Item Number, Quantity, Unit Price, Line Amount, Purch Unit, PO Date, Hospital", count: (p) => p.po_rows_count },
     { kind: "formulary", label: "Formulary (Siloam file)", desc: "The Siloam formulary: HNA, conversion, discount, Price, Base Price, HNA for SBP and type (CnC Reguler, CnC BPJS, Drugs). RFQ prices are compared with the Nett Price.", cols: "Kode Barang, Nama Barang, Principal, Merk, Status, Satuan, HNA, Konversi, Disc, Price, Base Price, HNA for SBP, Jenis", count: (p) => p.formulary_count },
     { kind: "sku_tagging", label: "SKU - Principal Tagging", desc: "Which principal supplies each SKU. This is the only place items are tagged to a principal.", cols: "ERP Code, Principal", count: (p) => p.sku_tagging_count },
     { kind: "benchmark", label: "Market benchmark (once per period)", desc: "Competitor prices from Siloam's own price file, with the source link. Used in the item table and the counter-offer plan.", cols: "ERP Code, Source, Price/PCS (incl. PPN), Link", count: (p) => p.benchmark_count },
@@ -110,8 +112,18 @@ async function adminPeriods(body) {
   table(tbl, [
     { label: "Period Name", get: (p) => el("div", {}, el("b", { text: p.name }), p.active ? el("span", { class: "badge ok", style: "margin-left: 8px;", text: "Active" }) : null) },
     { label: "Category", get: (p) => p.category },
-    { label: "Months Elapsed", num: true, get: (p) => `${p.months_elapsed} mo` },
-    { label: "PO Rows", num: true, get: (p) => num(p.po_rows_count || 0) },
+    { label: "Cut-off PO", get: (p) => {
+      const d = el("input", { type: "date", value: p.po_cutoff || null, "aria-label": `Cut-off PO ${p.name}` });
+      d.addEventListener("change", async () => { try { await send(`/api/admin/periods/${p.id}`, "PATCH", { po_cutoff: d.value || null }); toast("Cut-off disimpan, nilai PO semua nego di periode ini dihitung ulang"); adminEnter("periods"); } catch (e) { toast(e.message); } });
+      return d;
+    } },
+    { label: "Running months", num: true, get: (p) => {
+      const m = el("input", { type: "number", min: "1", max: "12", value: String(p.months_elapsed), style: "width:64px", "aria-label": `Running months ${p.name}` });
+      m.addEventListener("change", async () => { try { await send(`/api/admin/periods/${p.id}`, "PATCH", { months_elapsed: Number(m.value) }); toast("Running months disimpan, nilai setahun dihitung ulang"); adminEnter("periods"); } catch (e) { toast(e.message); } });
+      return el("div", {}, m, el("div", { class: "small muted", text: p.months_manual ? "manual" : "otomatis dari cut-off" }),
+        p.months_manual ? el("button", { type: "button", class: "act ghost small-btn", text: "Otomatis", onclick: async () => { try { await send(`/api/admin/periods/${p.id}`, "PATCH", { months_elapsed: null }); adminEnter("periods"); } catch (e) { toast(e.message); } } }) : null);
+    } },
+    { label: "PO rows (s.d. cut-off)", num: true, get: (p) => num(p.po_rows_count || 0) },
     { label: "Formulary", num: true, get: (p) => num(p.formulary_count || 0) },
     { label: "Benchmark", num: true, get: (p) => num(p.benchmark_count || 0) },
     { label: "Status", get: (p) => p.active ? el("span", { class: "pill good", text: `Active ${p.category} hub` }) : el("button", {
@@ -129,15 +141,19 @@ async function adminPeriods(body) {
   const pCat = el("select", {}, el("option", { value: "CnC", text: "CnC" }), el("option", { value: "Drugs", text: "Drugs" }));
   const pHalf = el("select", {}, el("option", { value: "End-Year", text: "End-Year" }), el("option", { value: "Mid-Year", text: "Mid-Year" }));
   const pYear = el("input", { type: "number", min: "2020", max: "2100", value: String(new Date().getFullYear()) });
-  const pMonths = el("input", { type: "number", min: "1", max: "12", value: "12" });
+  const pCut = el("input", { type: "date" });
+  const pMonths = el("input", { type: "number", min: "1", max: "12", placeholder: "otomatis dari cut-off" });
   const preview = el("p", { class: "small" });
-  const syncName = () => { preview.textContent = `Period name: ${pCat.value} ${pYear.value} ${pHalf.value}`; };
+  const defCut = () => `${pYear.value}-${pHalf.value === "Mid-Year" ? "06-30" : "10-31"}`;
+  const syncName = () => { pCut.value = pCut.dataset.touched ? pCut.value : defCut(); preview.textContent = `Period name: ${pCat.value} ${pYear.value} ${pHalf.value}`; };
+  pCut.addEventListener("input", () => { pCut.dataset.touched = "1"; });
   [pCat, pHalf, pYear].forEach((x) => x.addEventListener("input", syncName));
   syncName();
   const formMsg = el("p", { class: "error", hidden: "" });
   const pForm = el("form", { class: "progress-form" },
     el("div", { class: "row2" }, adminField("Category", pCat), adminField("Cycle", pHalf)),
-    el("div", { class: "row2" }, adminField("Year", pYear), adminField("Running months (bulan berjalan)", pMonths, "Annualized = YTD × 12 ÷ running months")),
+    el("div", { class: "row2" }, adminField("Year", pYear), adminField("Cut-off PO", pCut, "Mid-Year: s.d. 30 Jun, End-Year: s.d. 31 Okt (bisa diubah). PO setelah tanggal ini tidak dipakai.")),
+    adminField("Running months (opsional)", pMonths, "Kosong = otomatis dari cut-off (s.d. 31 Okt = 10 bulan). Nilai setahun = PO tahun ini × 12 ÷ running months."),
     preview,
     formMsg,
     el("div", { class: "actions" }, el("button", { type: "submit", class: "act", text: "Create period" }))
@@ -145,7 +161,7 @@ async function adminPeriods(body) {
   pForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
-      const made = await send("/api/admin/periods", "POST", { category: pCat.value, half: pHalf.value, year: parseInt(pYear.value, 10), months_elapsed: parseInt(pMonths.value, 10) || 12 });
+      const made = await send("/api/admin/periods", "POST", { category: pCat.value, half: pHalf.value, year: parseInt(pYear.value, 10), po_cutoff: pCut.value, months_elapsed: pMonths.value ? parseInt(pMonths.value, 10) : null });
       toast(`Period "${made.name}" created`);
       adminEnter("periods");
     } catch (err) {
@@ -588,4 +604,25 @@ async function adminReport(body) {
   }
   [status, cat, per].forEach((x) => x.addEventListener("change", load));
   load();
+}
+
+
+// PO data hub: one PO file for every period; the upload result lists odd lines to check.
+async function drawPoHub(box) {
+  let d;
+  try { d = await api("/api/admin/po"); } catch (e) { clear(box).append(el("p", { class: "error", text: e.message })); return; }
+  const file = el("input", { type: "file", accept: ".csv,.xlsx", class: "sr-only", id: "po-hub-file" });
+  const zone = dropZone(file, "Upload PO Export (semua tahun)");
+  const status = el("div", { class: "small" },
+    d.rows ? el("span", { class: "zone good", text: `${num(d.rows)} baris PO · ${d.from ? fmtDate(d.from) : "?"} s.d. ${d.to ? fmtDate(d.to) : "?"} ✓` }) : el("span", { class: "zone warn", text: "Belum ada PO" }),
+    d.file ? el("div", { class: "muted", text: `${d.file.name} · ${new Date(d.file.at).toLocaleString("en-GB")} · ${d.file.by}` }) : null,
+    d.report ? el("button", { type: "button", class: "act ghost small-btn", text: `Lihat hasil upload (${d.report.review.length} perlu dicek)`, onclick: () => showReport("PO Export", d.report) }) : null);
+  file.addEventListener("change", async () => {
+    if (!file.files.length) return;
+    const fd = new FormData(); fd.append("file", file.files[0]);
+    clear(status).append(el("span", { text: "Uploading & reading…" }));
+    try { const r = await upload("/api/admin/po/upload", fd); toast(`PO: ${r.report.ok} dari ${r.report.total} baris disimpan, ${r.report.review.length} perlu dicek`); await adminEnter("periods"); showReport("PO Export", r.report); }
+    catch (e) { clear(status).append(el("span", { class: "error", text: e.message })); }
+  });
+  clear(box).append(el("p", { class: "small muted", text: "Kolom: Vendor Name, Item Number, Quantity, Unit Price, Line Amount, Purch Unit, PO Date, Hospital. Satuan dan kode dirapikan otomatis." }), zone, status);
 }

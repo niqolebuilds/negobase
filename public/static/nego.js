@@ -1406,7 +1406,7 @@ async function openItem(id) {
       .filter(([, v]) => v != null).map(([l, v]) => el("div", { class: l === "Online nego" ? "t" : null }, el("span", { text: `${l} per piece` }), el("b", { text: unit(v) }),
         acuan && !["MOU", "Rata-rata PO"].includes(l) ? el("small", { text: `${v / acuan - 1 > 0 ? "+" : ""}${pct(v / acuan - 1)} vs ${tag}` }) : null)));
   const facts = el("div", { class: "facts" },
-    [["Satuan PO", it.po_unit_text || "—"], ["Pieces / PO unit", it.po_unit_pcs ? num(it.po_unit_pcs) : "—"], ["Qty PO tahun ini", it.po_qty_12m ? num(it.po_qty_12m) : "—"],
+    [["Satuan PO", it.po_unit_text || "—"], ["Pieces / PO unit", it.po_unit_pcs ? num(it.po_unit_pcs) : "—"], [it.po_year_used ? `Qty PO ${it.po_year_used}${it.po_annualize === false ? " (tahun lalu, dipakai apa adanya)" : ` (s.d. cut-off, × 12 ÷ ${ng.ov.cycle.months_elapsed || 12})`}` : "Qty PO", it.po_qty_12m ? num(it.po_qty_12m) : "—"],
       ["Nilai PO setahun (+PPN)", it.po_annualized_value_ppn ? money(it.po_annualized_value_ppn) : "—"], ["Pieces a year", it.annual_pcs ? num(it.annual_pcs) : "—"],
       ["Impact a year", it.impact == null ? "—" : `${it.impact > 0 ? "+" : ""}${money(it.impact)}`],
       ["Acuan harga", acuan ? `${tag}: ${unit(acuan)}` : "—"],
